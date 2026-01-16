@@ -11,7 +11,7 @@
 [User Wallet(EVM)]
   └─ signTypedData(EIP-712: TransferWithAuthorization) ─▶
       JSON(署名+ペイロード)
-                                [ICP Relayer Canister]
+                                [ICP Facilitator Canister]
                                 ├─ 事前検証: authorizationState/validBefore
                                 ├─ 手数料/残高チェック(MATIC 残高)
                                 ├─ EIP-1559 Tx 組立 + tECDSA署名
@@ -32,17 +32,20 @@ NEXT_PUBLIC_CHAIN_ID=137                    # 137: Polygon Mainnet / 80002: Poly
 NEXT_PUBLIC_RPC_URL=...                     # Alchemy/QuickNode 等
 NEXT_PUBLIC_EXPLORER_BASE=https://polygonscan.com
 NEXT_PUBLIC_JPYC_ADDRESS=0xE7C3D8C9a439feDe00D2600032D5dB0Be71C3c29 # JPYC FiatTokenV1 プロキシ。name/version/decimals は必ずオンチェーン取得
+NEXT_PUBLIC_FACILITATOR_CANISTER_ID=aaaaa-bbbbb-cccc
+NEXT_PUBLIC_IC_HOST=https://icp0.io
+NEXT_PUBLIC_FACILITATOR_ADDRESS=0x...
 NEXT_PUBLIC_AUTH_VALIDITY_SECONDS=900
 
-# relayer (運用メモ; Admin APIで投入)
-RELAYER_EVM_RPC_CANISTER=br5f7-7uaaa-aaaaa-qaaca-cai
-RELAYER_EVM_RPC_NETWORK=polygon-mainnet
-RELAYER_CHAIN_ID=137
-RELAYER_JPYC_ADDRESS=0xE7C3D8C9a439feDe00D2600032D5dB0Be71C3c29
-RELAYER_GAS_THRESHOLD_WEI=20000000000000000 # 0.02 MATIC 相当（要調整）
-RELAYER_MAX_FEE_MULTIPLIER=2.0
-RELAYER_PRIORITY_MULTIPLIER=1.2
-RELAYER_ECDSA_DERIVATION_PATH=["<32byte index>" ]
+# facilitator (運用メモ; Admin APIで投入)
+FACILITATOR_EVM_RPC_CANISTER=br5f7-7uaaa-aaaaa-qaaca-cai
+FACILITATOR_EVM_RPC_NETWORK=polygon-mainnet
+FACILITATOR_CHAIN_ID=137
+FACILITATOR_JPYC_ADDRESS=0xE7C3D8C9a439feDe00D2600032D5dB0Be71C3c29
+FACILITATOR_GAS_THRESHOLD_WEI=20000000000000000 # 0.02 MATIC 相当（要調整）
+FACILITATOR_MAX_FEE_MULTIPLIER=2.0
+FACILITATOR_PRIORITY_MULTIPLIER=1.2
+FACILITATOR_ECDSA_DERIVATION_PATH=["<32byte index>" ]
 RATE_LIMIT_PER_ADDR_PER_MIN=10
 DAILY_CAP_JPYC=10000
 ```
@@ -137,7 +140,7 @@ export async function signTransferWithAuthorization(from: `0x${string}`, to: `0x
 
 ```ts
 // HTTP 例（JSON）
-await fetch('/api/relayer/settle', {
+await fetch('/api/facilitator/settle', {
   method: 'POST',
   headers: { 'content-type': 'application/json' },
   body: JSON.stringify({
@@ -165,7 +168,7 @@ await fetch('/api/relayer/settle', {
 ### 3.1 ステート
 
 ```text
-Relayer {
+Facilitator {
   evm_addr: text,            // tECDSA公開鍵→EVM address
   ecdsa_key_name: text,      // "secp256k1" / "test_key_1"
   ecdsa_derivation_path: vec<blob>,
@@ -200,7 +203,7 @@ service : {
   }) -> (variant { ok: text; err: text });
 
   // read
-  info: () -> (record { relayer_addr: text; gas_wei: nat; threshold_wei: nat }) query;
+  info: () -> (record { facilitator_addr: text; gas_wei: nat; threshold_wei: nat }) query;
   logs: (opt nat64, nat32) -> (vec record { ts: nat64; from: text; to: text; value: nat; tx: text; status: text }) query;
 
   // admin
@@ -208,7 +211,7 @@ service : {
   set_threshold: (nat) -> ();
   set_chain_id: (nat) -> ();
   set_ecdsa_derivation_path: (vec blob) -> ();
-  set_relayer_address: (text) -> ();
+  set_facilitator_address: (text) -> ();
   add_asset: (principal, text /*evm_address*/, nat /*fee_bps*/) -> ();
   deprecate_asset: (principal) -> ();
   disable_asset: (principal) -> ();
@@ -232,7 +235,7 @@ service : {
 5. **(任意) 静的実行**: 同じく `eth_call` で `transferWithAuthorization` をシミュレート
 6. **レート制限**: アドレス毎の回数・日次上限
 7. **手数料前提**: `eth_maxPriorityFeePerGas` / `eth_getBlockByNumber` で優先手数料・BaseFee を取得
-8. **ガス残高**: EVM RPC の `eth_getBalance(relayer)` ≥ `threshold_wei`（満たさない→`gas_empty`）
+8. **ガス残高**: EVM RPC の `eth_getBalance(facilitator)` ≥ `threshold_wei`（満たさない→`gas_empty`）
 
 ### 3.5 送信（EIP-1559）
 
@@ -241,7 +244,7 @@ service : {
 * `gas = eth_estimateGas`（EVM RPC 経由で取得）
 * 手数料：`maxPriority = eth_maxPriorityFeePerGas * PRIORITY_MULTIPLIER`
   `maxFee = baseFee * MAX_FEE_MULTIPLIER + maxPriority`
-* `nonce = eth_getTransactionCount(relayer)`（同キャニスターへリクエスト）
+* `nonce = eth_getTransactionCount(facilitator)`（同キャニスターへリクエスト）
 * **0x02 Typed RLP エンコード → tECDSA 署名 → eth_sendRawTransaction**（EVM RPC キャニスターへ送信）
 * 戻り: `txHash`（ログ保存）
 
@@ -253,9 +256,9 @@ service : {
 
 ```bash
 dfx start --clean --enable-tecdsa
-dfx deploy relayer
-# Admin 設定投入: set_rpc_endpoint / set_chain_id / set_ecdsa_derivation_path / set_relayer_address / add_asset / set_threshold / pause(false)
-# relayer の EVM アドレス表示APIを用意し MATIC (Amoy) を入金
+dfx deploy facilitator
+# Admin 設定投入: set_rpc_endpoint / set_chain_id / set_ecdsa_derivation_path / set_facilitator_address / add_asset / set_threshold / pause(false)
+# facilitator の EVM アドレス表示APIを用意し MATIC (Amoy) を入金
 ```
 
 ### 4.2 ステージング（Polygon Amoy）

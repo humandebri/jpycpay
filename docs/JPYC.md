@@ -263,7 +263,7 @@ Returns current implementation (`0xAFaC17fC3936A29ca2D2787CeD3C5D1C52007D2E`).
 
    * Construct `TransferWithAuthorization` message
    * Sign using EIP-712 (domain = JPYC)
-2. Backend or relayer:
+2. Backend or facilitator:
 
    * Calls `transferWithAuthorization()` on the Proxy
 3. Proxy delegates → FiatTokenV1 logic executes transfer

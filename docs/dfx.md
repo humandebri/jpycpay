@@ -5,7 +5,7 @@ dfx 0.24.3 以降
 
 あなたの identity に cycles があること （確認は dfx cycles balance --network ic）
 
-dfx.json に canister 定義が記載済み（例：relayer）
+dfx.json に canister 定義が記載済み（例：facilitator）
 
 2️⃣ Canister 作成
 # 新規 canister を identity 直轄で作成 (1 ICP を cycles に変換、fiduciary サブネットへ配置)
@@ -29,7 +29,7 @@ dfx ledger --network ic top-up evkq6-tyaaa-aaaar-qbxza-cai --amount 1
 4️⃣ デプロイ （初回 install）
 dfx canister --network ic install evkq6-tyaaa-aaaar-qbxza-cai --no-wallet \
   --mode install \
-  --wasm target/wasm32-unknown-unknown/release/relayer.wasm
+  --wasm target/wasm32-unknown-unknown/release/facilitator.wasm
 
 
 初期設定コマンド例:
@@ -40,7 +40,7 @@ CID=evkq6-tyaaa-aaaar-qbxza-cai
 dfx canister --network ic call $CID set_rpc_endpoint '("https://polygon-rpc.com")'
 dfx canister --network ic call $CID set_chain_id '(137 : nat)'
 dfx canister --network ic call $CID set_ecdsa_derivation_path '(vec { blob "\00\00\00\00" })'
-dfx canister --network ic call $CID derive_relayer_address '()'
+dfx canister --network ic call $CID derive_facilitator_address '()'
 dfx canister --network ic call $CID set_threshold '(100000000000000000 : nat)'
 dfx canister --network ic call $CID add_asset '(principal "be2us-64aaa-aaaaa-qaabq-cai", "0xE7C3D8C9a439feDe00D2600032D5dB0Be71C3c29", 0)'
 dfx canister --network ic call $CID refresh_gas_balance '()'
@@ -55,11 +55,11 @@ dfx.json 例：
 
 {
   "canisters": {
-    "relayer": {
-      "main": "src/relayer/main.rs",
+    "facilitator": {
+      "main": "src/facilitator/main.rs",
       "type": "rust",
-      "wasm": "target/wasm32-unknown-unknown/release/relayer.wasm.gz",
-      "candid": "relayer.did"
+      "wasm": "target/wasm32-unknown-unknown/release/facilitator.wasm.gz",
+      "candid": "facilitator.did"
     }
   },
   "networks": { "ic": { "providers": ["https://ic0.app"], "type": "persistent" } }
@@ -68,7 +68,7 @@ dfx.json 例：
 5️⃣ 再デプロイ（アップグレード）
 dfx canister --network ic install evkq6-tyaaa-aaaar-qbxza-cai --no-wallet \
   --mode upgrade \
-  --wasm target/wasm32-unknown-unknown/release/relayer.wasm
+  --wasm target/wasm32-unknown-unknown/release/facilitator.wasm
 
 
 🔁 upgrade は 状態保持。
@@ -96,6 +96,6 @@ ICP 残高 確認	dfx ledger --network ic balance
 Cycles 残高 確認	dfx cycles balance --network ic
 Canister 作成	dfx ledger --network ic create-canister "$(dfx identity get-principal)" --amount 1 --subnet-type fiduciary
 Cycles 補給	dfx ledger --network ic top-up <CANISTER_ID> --amount 1
-リレーアドレス同期	dfx canister --network ic call <CANISTER_ID> derive_relayer_address '()'
-デプロイ	dfx canister --network ic install <CANISTER_ID> --no-wallet --wasm target/wasm32-unknown-unknown/release/relayer.wasm
+リレーアドレス同期	dfx canister --network ic call <CANISTER_ID> derive_facilitator_address '()'
+デプロイ	dfx canister --network ic install <CANISTER_ID> --no-wallet --wasm target/wasm32-unknown-unknown/release/facilitator.wasm
 状態 確認	dfx canister --network ic status <CANISTER_ID>

@@ -2,11 +2,11 @@
   "version": 1,
   "dfx": "0.24.3",
   "canisters": {
-    "relayer": {
+    "facilitator": {
       "type": "rust",
-      "package": "relayer",
-      "candid": "canisters/relayer/relayer.did",
-      "wasm": "target/wasm32-unknown-unknown/release/relayer.wasm",
+      "package": "facilitator",
+      "candid": "canisters/facilitator/facilitator.did",
+      "wasm": "target/wasm32-unknown-unknown/release/facilitator.wasm",
       "build": [
         "cargo",
         "build",
@@ -14,7 +14,7 @@
         "wasm32-unknown-unknown",
         "--release",
         "--package",
-        "relayer"
+        "facilitator"
       ]
     },
     "jpyc_wrapper": {

@@ -136,7 +136,7 @@ export function getX402Defaults() {
       process.env.X402_ASSET ?? process.env.NEXT_PUBLIC_JPYC_ADDRESS ?? "",
     payTo:
       process.env.X402_PAY_TO ??
-      process.env.NEXT_PUBLIC_RELAYER_ADDRESS ??
+      process.env.NEXT_PUBLIC_FACILITATOR_ADDRESS ??
       "merchant",
     maxTimeoutSeconds: Number.parseInt(
       process.env.X402_MAX_TIMEOUT_SECONDS ?? "60",

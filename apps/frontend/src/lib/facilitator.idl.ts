@@ -1,13 +1,47 @@
-// Where: apps/frontend/src/lib/relayer.idl.ts
-// What: Candid bindings for the relayer canister API.
+// Where: apps/frontend/src/lib/facilitator.idl.ts
+// What: Candid bindings for the facilitator canister API.
 // Why: Keep frontend types aligned with the canister interface.
 import type { Principal } from "@dfinity/principal";
 
 type CandidIDL = typeof import("@dfinity/candid").IDL;
 
 export const idlFactory = ({ IDL }: { IDL: CandidIDL }) => {
+  const HeaderField = IDL.Tuple(IDL.Text, IDL.Text);
+
+  const StreamingCallbackToken = IDL.Record({
+    key: IDL.Text,
+    index: IDL.Nat,
+  });
+
+  const StreamingCallback = IDL.Record({
+    principal: IDL.Principal,
+    method: IDL.Text,
+  });
+
+  const StreamingStrategy = IDL.Variant({
+    Callback: IDL.Record({
+      token: StreamingCallbackToken,
+      callback: StreamingCallback,
+    }),
+  });
+
+  const HttpRequest = IDL.Record({
+    url: IDL.Text,
+    method: IDL.Text,
+    body: IDL.Vec(IDL.Nat8),
+    headers: IDL.Vec(HeaderField),
+  });
+
+  const HttpResponse = IDL.Record({
+    status_code: IDL.Nat16,
+    body: IDL.Vec(IDL.Nat8),
+    headers: IDL.Vec(HeaderField),
+    streaming_strategy: IDL.Opt(StreamingStrategy),
+    upgrade: IDL.Opt(IDL.Bool),
+  });
+
   const InfoResponse = IDL.Record({
-    relayer_addr: IDL.Text,
+    facilitator_addr: IDL.Text,
     threshold_wei: IDL.Nat,
     gas_wei: IDL.Nat,
     cycles_balance: IDL.Nat,
@@ -45,15 +79,17 @@ export const idlFactory = ({ IDL }: { IDL: CandidIDL }) => {
     add_asset: IDL.Func([IDL.Principal, IDL.Text, IDL.Nat], [], []),
     deprecate_asset: IDL.Func([IDL.Principal], [], []),
     disable_asset: IDL.Func([IDL.Principal], [], []),
-    derive_relayer_address: IDL.Func([], [Result_1], []),
-    get_relayer_address: IDL.Func([], [IDL.Opt(IDL.Text)], ["query"]),
+    derive_facilitator_address: IDL.Func([], [Result_1], []),
+    get_facilitator_address: IDL.Func([], [IDL.Opt(IDL.Text)], ["query"]),
+    http_request: IDL.Func([HttpRequest], [HttpResponse], ["query"]),
+    http_request_update: IDL.Func([HttpRequest], [HttpResponse], []),
     info: IDL.Func([], [InfoResponse], ["query"]),
     logs: IDL.Func([IDL.Opt(IDL.Nat64), IDL.Nat32], [IDL.Vec(LogEntry)], ["query"]),
     pause: IDL.Func([IDL.Bool], [], []),
     refresh_gas_balance: IDL.Func([], [Result], []),
     set_chain_id: IDL.Func([IDL.Nat], [], []),
     set_ecdsa_derivation_path: IDL.Func([IDL.Vec(IDL.Vec(IDL.Nat8))], [], []),
-    set_relayer_address: IDL.Func([IDL.Text], [], []),
+    set_facilitator_address: IDL.Func([IDL.Text], [], []),
     set_rpc_endpoint: IDL.Func([IDL.Text], [], []),
     set_threshold: IDL.Func([IDL.Nat], [], []),
     submit_authorization: IDL.Func([SubmitAuthorizationRequest], [Result_1], []),
@@ -61,7 +97,7 @@ export const idlFactory = ({ IDL }: { IDL: CandidIDL }) => {
 };
 
 export interface InfoResponse {
-  relayer_addr: string;
+  facilitator_addr: string;
   threshold_wei: bigint;
   gas_wei: bigint;
   cycles_balance: bigint;
@@ -95,6 +131,23 @@ export interface SubmitAuthorizationRequest {
   chain_id: bigint;
 }
 
+export type HeaderField = [string, string];
+
+export interface HttpRequest {
+  url: string;
+  method: string;
+  body: Uint8Array;
+  headers: HeaderField[];
+}
+
+export interface HttpResponse {
+  status_code: number;
+  body: Uint8Array;
+  headers: HeaderField[];
+  streaming_strategy: [] | [unknown];
+  upgrade: [] | [boolean];
+}
+
 export interface InitArgs {
   daily_cap_token: [] | [bigint];
   ecdsa_key_name: string;
@@ -111,15 +164,17 @@ export interface _SERVICE {
   add_asset: (arg_0: Principal, arg_1: string, arg_2: bigint) => Promise<void>;
   deprecate_asset: (arg_0: Principal) => Promise<void>;
   disable_asset: (arg_0: Principal) => Promise<void>;
-  derive_relayer_address: () => Promise<Result_1>;
-  get_relayer_address: () => Promise<[] | [string]>;
+  derive_facilitator_address: () => Promise<Result_1>;
+  get_facilitator_address: () => Promise<[] | [string]>;
+  http_request: (arg_0: HttpRequest) => Promise<HttpResponse>;
+  http_request_update: (arg_0: HttpRequest) => Promise<HttpResponse>;
   info: () => Promise<InfoResponse>;
   logs: (arg_0: [] | [bigint], arg_1: number) => Promise<Array<LogEntry>>;
   pause: (arg_0: boolean) => Promise<void>;
   refresh_gas_balance: () => Promise<Result>;
   set_chain_id: (arg_0: bigint) => Promise<void>;
   set_ecdsa_derivation_path: (arg_0: Uint8Array[]) => Promise<void>;
-  set_relayer_address: (arg_0: string) => Promise<void>;
+  set_facilitator_address: (arg_0: string) => Promise<void>;
   set_rpc_endpoint: (arg_0: string) => Promise<void>;
   set_threshold: (arg_0: bigint) => Promise<void>;
   submit_authorization: (arg_0: SubmitAuthorizationRequest) => Promise<Result_1>;

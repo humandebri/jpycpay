@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "JPYC Gasless Relayer",
+  title: "JPYC Gasless Facilitator",
   description:
     "Generate EIP-3009 authorizations and relay them through the Internet Computer canister",
 };

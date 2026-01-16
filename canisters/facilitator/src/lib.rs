@@ -1,4 +1,4 @@
-//! ICP Relayer canister skeleton for gasless JPYC transfers via EIP-3009.
+//! ICP Facilitator canister for gasless JPYC transfers via EIP-3009.
 //! This implementation sets up the persistent state, admin APIs, and an
 //! entry point to submit authorizations. RPC interactions are issued via
 //! direct HTTP outcalls to the configured Ethereum RPC endpoint.
@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::TryFrom;
 
+use base64::engine::general_purpose::STANDARD as Base64Engine;
+use base64::Engine;
 use candid::{CandidType, Nat, Principal};
 use ic_cdk::api::{msg_caller, stable_size, time};
 use ic_cdk::call::Call;
@@ -23,31 +25,42 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 
 type InternalResult<T> = std::result::Result<T, RelayError>;
 
 const WASM_PAGE_BYTES: u64 = 65_536;
+const X402_VERSION: u32 = 2;
+const PAYMENT_SIGNATURE_HEADER: &str = "PAYMENT-SIGNATURE";
+const PAYMENT_REQUIRED_HEADER: &str = "PAYMENT-REQUIRED";
+const PAYMENT_RESPONSE_HEADER: &str = "PAYMENT-RESPONSE";
+const SIGN_IN_WITH_X_HEADER: &str = "SIGN-IN-WITH-X";
+const CORS_ALLOW_ORIGIN: &str = "*";
 
 thread_local! {
-    static STATE: RefCell<Option<RelayerState>> = RefCell::new(None);
+    static STATE: RefCell<Option<FacilitatorState>> = RefCell::new(None);
 }
 
 #[derive(Clone, Debug, Default, CandidType, Deserialize, Serialize)]
-struct RelayerState {
+struct FacilitatorState {
     admins: BTreeSet<Principal>,
-    config: RelayerConfig,
+    config: FacilitatorConfig,
     assets: BTreeMap<Principal, AssetConfig>,
     rate_limit: RateLimitConfig,
     rate_state: RateLimitState,
     logs: Vec<PaymentLog>,
     next_log_id: u64,
     last_known_gas: Nat,
+    access_records: BTreeSet<PaymentAccess>,
+    siwx_nonces: BTreeSet<SiwxNonce>,
 }
 
 #[derive(Clone, Debug, Default, CandidType, Deserialize, Serialize)]
-struct RelayerConfig {
-    evm_addr: Option<String>,
+struct FacilitatorConfig {
+    facilitator_addr: Option<String>,
     ecdsa_key_name: String,
     ecdsa_derivation_path: Vec<Vec<u8>>,
     chain_id: Option<Nat>,
@@ -120,11 +133,64 @@ enum PaymentStatus {
 
 #[derive(Clone, Debug, CandidType, Deserialize, Serialize)]
 struct InfoResponse {
-    relayer_addr: String,
+    facilitator_addr: String,
     gas_wei: Nat,
     threshold_wei: Nat,
     cycles_balance: Nat,
     assets: Vec<AssetInfo>,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct PaymentAccess {
+    resource: String,
+    address: String,
+    chain_id: u64,
+}
+
+#[derive(Clone, Debug, CandidType, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct SiwxNonce {
+    address: String,
+    chain_id: u64,
+    nonce: String,
+}
+
+type HeaderField = (String, String);
+
+#[derive(Clone, Debug, CandidType, Deserialize)]
+struct HttpRequest {
+    method: String,
+    url: String,
+    headers: Vec<HeaderField>,
+    body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, CandidType, Serialize)]
+struct HttpResponse {
+    status_code: u16,
+    headers: Vec<HeaderField>,
+    body: Vec<u8>,
+    streaming_strategy: Option<StreamingStrategy>,
+    upgrade: Option<bool>,
+}
+
+#[derive(Clone, Debug, CandidType, Serialize)]
+enum StreamingStrategy {
+    Callback {
+        callback: StreamingCallback,
+        token: StreamingCallbackToken,
+    },
+}
+
+#[derive(Clone, Debug, CandidType, Serialize)]
+struct StreamingCallbackToken {
+    key: String,
+    index: Nat,
+}
+
+#[derive(Clone, Debug, CandidType, Serialize)]
+struct StreamingCallback {
+    method: String,
+    principal: Principal,
 }
 
 #[derive(Clone, Debug, CandidType, Deserialize)]
@@ -140,6 +206,99 @@ struct SubmitAuthorizationRequest {
     sig_r: Vec<u8>,
     sig_s: Vec<u8>,
     chain_id: Nat,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaymentSignature {
+    v: u8,
+    r: String,
+    s: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaymentAuthorizationPayload {
+    asset_principal: String,
+    from: String,
+    to: String,
+    value: String,
+    valid_after: String,
+    valid_before: String,
+    nonce: String,
+    signature: PaymentSignature,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaymentRequirement {
+    scheme: String,
+    network: String,
+    amount: String,
+    asset: String,
+    pay_to: String,
+    max_timeout_seconds: u64,
+    #[serde(default)]
+    schema: Option<Value>,
+    #[serde(default)]
+    extra: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PaymentPayload {
+    x402_version: u32,
+    payload: PaymentAuthorizationPayload,
+    accepted: PaymentRequirement,
+    #[serde(default)]
+    extensions: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceInfo {
+    url: String,
+    description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    website: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaymentRequiredResponse {
+    x402_version: u32,
+    error: String,
+    resource: ResourceInfo,
+    accepts: Vec<PaymentRequirement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaymentResponse {
+    tx_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignInWithX {
+    domain: String,
+    address: String,
+    statement: Option<String>,
+    uri: String,
+    version: String,
+    chain_id: String,
+    nonce: String,
+    issued_at: String,
+    expiration_time: Option<String>,
+    not_before: Option<String>,
+    request_id: Option<String>,
+    resources: Option<Vec<String>>,
+    signature: String,
+    signature_scheme: Option<String>,
 }
 
 #[derive(Clone, Debug, CandidType, Deserialize, Serialize)]
@@ -174,7 +333,7 @@ enum RelayError {
         expected: Nat,
         actual: Nat,
     },
-    RelayerAddressMissing,
+    FacilitatorAddressMissing,
     AssetNotRegistered,
     AssetNotActive,
     AuthorizationExpired,
@@ -247,7 +406,9 @@ impl std::fmt::Display for RelayError {
             RelayError::ConfigurationMissing { field } => {
                 write!(f, "configuration missing: {}", field)
             }
-            RelayError::RelayerAddressMissing => write!(f, "relayer address not configured"),
+            RelayError::FacilitatorAddressMissing => {
+                write!(f, "facilitator address not configured")
+            }
             RelayError::AssetNotRegistered => write!(f, "asset not registered"),
             RelayError::AssetNotActive => write!(f, "asset not active"),
             RelayError::AuthorizationExpired => write!(f, "authorization expired"),
@@ -298,6 +459,14 @@ impl std::fmt::Display for RelayError {
                 "gas balance low: required {}, actual {}",
                 required, actual
             ),
+            RelayError::ChainIdMismatch {
+                expected,
+                actual,
+            } => write!(
+                f,
+                "chain id mismatch: expected {}, actual {}",
+                expected, actual
+            ),
             RelayError::RateLimited => write!(f, "rate limit exceeded"),
             RelayError::JsonError { message } => write!(f, "json error: {}", message),
             RelayError::NotImplemented { feature } => {
@@ -338,18 +507,18 @@ impl Default for InitArgs {
     }
 }
 
-fn state_mut<T>(f: impl FnOnce(&mut RelayerState) -> T) -> T {
+fn state_mut<T>(f: impl FnOnce(&mut FacilitatorState) -> T) -> T {
     STATE.with(|cell| {
         let mut guard = cell.borrow_mut();
-        let state = guard.as_mut().expect("relayer state not initialized");
+        let state = guard.as_mut().expect("facilitator state not initialized");
         f(state)
     })
 }
 
-fn state_ref<T>(f: impl FnOnce(&RelayerState) -> T) -> T {
+fn state_ref<T>(f: impl FnOnce(&FacilitatorState) -> T) -> T {
     STATE.with(|cell| {
         let guard = cell.borrow();
-        let state = guard.as_ref().expect("relayer state not initialized");
+        let state = guard.as_ref().expect("facilitator state not initialized");
         f(state)
     })
 }
@@ -371,8 +540,8 @@ fn init(args: Option<InitArgs>) {
     let mut admins: BTreeSet<Principal> = args.admins.into_iter().collect();
     admins.insert(msg_caller());
 
-    let config = RelayerConfig {
-        evm_addr: None,
+    let config = FacilitatorConfig {
+        facilitator_addr: None,
         ecdsa_key_name: args.ecdsa_key_name,
         ecdsa_derivation_path: args.ecdsa_derivation_path.unwrap_or_default(),
         chain_id: args.chain_id,
@@ -388,7 +557,7 @@ fn init(args: Option<InitArgs>) {
         daily_cap_token: args.daily_cap_token.unwrap_or(10_000),
     };
 
-    let state = RelayerState {
+    let state = FacilitatorState {
         admins,
         config,
         assets: BTreeMap::new(),
@@ -397,6 +566,8 @@ fn init(args: Option<InitArgs>) {
         logs: Vec::new(),
         next_log_id: 1,
         last_known_gas: Nat::from(0_u32),
+        access_records: BTreeSet::new(),
+        siwx_nonces: BTreeSet::new(),
     };
 
     STATE.with(|cell| {
@@ -415,7 +586,7 @@ fn pre_upgrade() {
     let written_pages = stable_pages_after.saturating_sub(stable_pages_before);
     let written_bytes = written_pages * WASM_PAGE_BYTES;
     ic_cdk::println!(
-        "[relayer] pre_upgrade: stable_pages_before={}, stable_pages_after={}, written_bytes~{}",
+        "[facilitator] pre_upgrade: stable_pages_before={}, stable_pages_after={}, written_bytes~{}",
         stable_pages_before,
         stable_pages_after,
         written_bytes
@@ -425,11 +596,11 @@ fn pre_upgrade() {
 #[post_upgrade]
 fn post_upgrade() {
     let stable_pages_before = stable_size();
-    let (snapshot,): (Option<RelayerState>,) =
+    let (snapshot,): (Option<FacilitatorState>,) =
         stable_restore().unwrap_or_else(|e| trap(&format!("failed to restore state: {}", e)));
     let stable_pages_after = stable_size();
     ic_cdk::println!(
-        "[relayer] post_upgrade: stable_pages_before={}, stable_pages_after={}, restored_logs={}, restored_assets={}",
+        "[facilitator] post_upgrade: stable_pages_before={}, stable_pages_after={}, restored_logs={}, restored_assets={}",
         stable_pages_before,
         stable_pages_after,
         snapshot
@@ -450,9 +621,9 @@ fn post_upgrade() {
 fn info() -> InfoResponse {
     let cycles = ic_cdk::api::canister_cycle_balance();
     state_ref(|state| InfoResponse {
-        relayer_addr: state
+        facilitator_addr: state
             .config
-            .evm_addr
+            .facilitator_addr
             .clone()
             .unwrap_or_else(|| "".to_string()),
         gas_wei: state.last_known_gas.clone(),
@@ -503,6 +674,35 @@ fn logs(start_after: Option<u64>, limit: u32) -> Vec<LogEntry> {
     })
 }
 
+#[query]
+fn http_request(req: HttpRequest) -> HttpResponse {
+    if req.method.eq_ignore_ascii_case("OPTIONS") {
+        return cors_preflight_response();
+    }
+    if req.method.eq_ignore_ascii_case("POST") {
+        return method_not_allowed_response("POST must use update call");
+    }
+    not_found_response()
+}
+
+#[update]
+async fn http_request_update(req: HttpRequest) -> HttpResponse {
+    if req.method.eq_ignore_ascii_case("OPTIONS") {
+        return cors_preflight_response();
+    }
+
+    if !req.method.eq_ignore_ascii_case("POST") {
+        return method_not_allowed_response("Unsupported method");
+    }
+
+    let path = extract_path(&req.url);
+    if path != "/api/submit" {
+        return not_found_response();
+    }
+
+    handle_submit_request(req).await
+}
+
 #[update]
 fn set_rpc_endpoint(url: String) {
     if let Err(err) = ensure_admin() {
@@ -543,7 +743,7 @@ fn set_ecdsa_derivation_path(path: Vec<Vec<u8>>) {
 }
 
 #[update]
-fn set_relayer_address(address: String) {
+fn set_facilitator_address(address: String) {
     if let Err(err) = ensure_admin() {
         ic_cdk::trap(&err.to_string());
     }
@@ -551,16 +751,16 @@ fn set_relayer_address(address: String) {
         Ok(addr) => addr,
         Err(err) => ic_cdk::trap(&err.to_string()),
     };
-    state_mut(|state| state.config.evm_addr = Some(normalized));
+    state_mut(|state| state.config.facilitator_addr = Some(normalized));
 }
 
 #[query]
-fn get_relayer_address() -> Option<String> {
-    state_ref(|state| state.config.evm_addr.clone())
+fn get_facilitator_address() -> Option<String> {
+    state_ref(|state| state.config.facilitator_addr.clone())
 }
 
 #[update]
-async fn derive_relayer_address() -> Result<String, String> {
+async fn derive_facilitator_address() -> Result<String, String> {
     if let Err(err) = ensure_admin() {
         return Err(err.to_string());
     }
@@ -593,16 +793,21 @@ async fn derive_relayer_address() -> Result<String, String> {
     let mut addr = [0u8; 20];
     addr.copy_from_slice(&hash[12..]);
     let address = format!("0x{}", hex::encode(addr));
-    state_mut(|state| state.config.evm_addr = Some(address.clone()));
+    state_mut(|state| state.config.facilitator_addr = Some(address.clone()));
     Ok(address)
 }
 
 #[update]
 async fn refresh_gas_balance() -> Result<Nat, String> {
-    let (address_opt, chain_id_opt) =
-        state_ref(|state| (state.config.evm_addr.clone(), state.config.chain_id.clone()));
+    let (address_opt, chain_id_opt) = state_ref(|state| {
+        (
+            state.config.facilitator_addr.clone(),
+            state.config.chain_id.clone(),
+        )
+    });
 
-    let address = address_opt.ok_or_else(|| RelayError::RelayerAddressMissing.to_string())?;
+    let address =
+        address_opt.ok_or_else(|| RelayError::FacilitatorAddressMissing.to_string())?;
     let chain_id_nat = chain_id_opt.ok_or_else(|| {
         RelayError::ConfigurationMissing {
             field: "chain_id".into(),
@@ -720,7 +925,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
     let threshold_wei = config_snapshot.threshold_wei.clone();
     let max_fee_multiplier = config_snapshot.max_fee_multiplier;
     let priority_multiplier = config_snapshot.priority_multiplier;
-    let relayer_addr_opt = config_snapshot.evm_addr.clone();
+    let facilitator_addr_opt = config_snapshot.facilitator_addr.clone();
     let chain_id_opt = config_snapshot.chain_id.clone();
     let ecdsa_key_name = config_snapshot.ecdsa_key_name.clone();
     let derivation_path = config_snapshot.ecdsa_derivation_path.clone();
@@ -762,12 +967,12 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
         });
     }
 
-    let relayer_addr = relayer_addr_opt.ok_or_else(|| {
-        mark_log_failure(log_id, "relayer address not configured");
-        RelayError::RelayerAddressMissing
+    let facilitator_addr = facilitator_addr_opt.ok_or_else(|| {
+        mark_log_failure(log_id, "facilitator address not configured");
+        RelayError::FacilitatorAddressMissing
     })?;
 
-    let relayer_addr_bytes = match evm_address_bytes(&relayer_addr) {
+    let facilitator_addr_bytes = match evm_address_bytes(&facilitator_addr) {
         Ok(bytes) => bytes,
         Err(err) => {
             mark_log_failure(log_id, &err.to_string());
@@ -820,7 +1025,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
     if let Err(err) = simulate_transfer_call(
         chain_id_u64,
         &asset_cfg.evm_address,
-        &relayer_addr,
+        &facilitator_addr,
         &call_data,
     )
     .await
@@ -832,7 +1037,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
     let gas_estimate = match estimate_gas(
         chain_id_u64,
         &asset_cfg.evm_address,
-        &relayer_addr,
+        &facilitator_addr,
         &call_data,
     )
     .await
@@ -915,7 +1120,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
 
     let max_fee_per_gas = base_fee_scaled.clone() + priority_fee_effective.clone();
 
-    let balance = match fetch_balance(chain_id_u64, &relayer_addr).await {
+    let balance = match fetch_balance(chain_id_u64, &facilitator_addr).await {
         Ok(val) => val,
         Err(err) => {
             mark_log_failure(log_id, &err.to_string());
@@ -926,7 +1131,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
     state_mut(|state| state.last_known_gas = balance.clone());
 
     if balance < threshold_wei {
-        mark_log_failure(log_id, "relayer gas below threshold");
+        mark_log_failure(log_id, "facilitator gas below threshold");
         return Err(RelayError::GasBalanceLow {
             required: threshold_wei,
             actual: balance,
@@ -935,7 +1140,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
 
     let chain_id = chain_id_nat;
 
-    let nonce = match fetch_nonce(chain_id_u64, &relayer_addr).await {
+    let nonce = match fetch_nonce(chain_id_u64, &facilitator_addr).await {
         Ok(val) => val,
         Err(err) => {
             mark_log_failure(log_id, &err.to_string());
@@ -972,7 +1177,7 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
         &ecdsa_key_name,
         &derivation_path,
         &sighash,
-        &relayer_addr_bytes,
+        &facilitator_addr_bytes,
     )
     .await
     {
@@ -1005,6 +1210,571 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
     Ok(tx_hash)
 }
 
+async fn handle_submit_request(req: HttpRequest) -> HttpResponse {
+    let resource_url = req.url.clone();
+    let (origin, host) = match parse_origin_and_host(&resource_url) {
+        Some(parts) => parts,
+        None => return bad_request_response("Invalid request URL"),
+    };
+
+    let chain_id_nat = state_ref(|state| state.config.chain_id.clone());
+    let chain_id_nat = match chain_id_nat {
+        Some(value) => value,
+        None => return server_error_response("chain id not configured"),
+    };
+    let chain_id = match nat_to_u64(&chain_id_nat) {
+        Ok(value) => value,
+        Err(_) => return server_error_response("chain id not configured"),
+    };
+
+    let payment_header =
+        header_value(&req.headers, PAYMENT_SIGNATURE_HEADER).map(|v| v.to_string());
+    let sign_in_header =
+        header_value(&req.headers, SIGN_IN_WITH_X_HEADER).map(|v| v.to_string());
+
+    let asset_default = state_ref(default_asset_address);
+    let payment_required = match asset_default {
+        Some(asset_address) => build_payment_required(
+            &resource_url,
+            &origin,
+            chain_id,
+            asset_address,
+            "No PAYMENT-SIGNATURE header provided",
+        ),
+        None => {
+            return server_error_response("no asset configured");
+        }
+    };
+
+    if payment_header.is_none() && sign_in_header.is_none() {
+        return payment_required_response(payment_required, "Payment required");
+    }
+
+    if let Some(header) = payment_header {
+        let parsed: PaymentPayload = match decode_base64_json(&header) {
+            Ok(value) => value,
+            Err(err) => return bad_request_response(&err),
+        };
+
+        if parsed.x402_version != X402_VERSION {
+            return bad_request_response("Unsupported x402 version");
+        }
+
+        let accepted_chain_id = match parse_caip2_chain_id(&parsed.accepted.network) {
+            Some(value) => value,
+            None => return bad_request_response("Invalid network format"),
+        };
+        if accepted_chain_id != chain_id {
+            return bad_request_response("Network mismatch");
+        }
+        if parsed.accepted.scheme != "exact" {
+            return bad_request_response("Unsupported scheme");
+        }
+
+        let accepted_amount = match nat_from_dec(&parsed.accepted.amount) {
+            Ok(value) => value,
+            Err(_) => return bad_request_response("Invalid amount"),
+        };
+        let payload_amount = match nat_from_dec(&parsed.payload.value) {
+            Ok(value) => value,
+            Err(_) => return bad_request_response("Invalid amount"),
+        };
+        if accepted_amount != payload_amount {
+            return bad_request_response("Amount mismatch");
+        }
+
+        let submit = match build_submit_request(&parsed.payload, accepted_chain_id) {
+            Ok(value) => value,
+            Err(err) => return bad_request_response(&err.to_string()),
+        };
+
+        let asset_address = match asset_address_for_principal(&submit.asset) {
+            Some(value) => value,
+            None => return bad_request_response("Asset not registered"),
+        };
+        if asset_address != parsed.accepted.asset {
+            return bad_request_response("Asset mismatch");
+        }
+
+        let tx_hash = match submit_authorization_internal(submit).await {
+            Ok(value) => value,
+            Err(err) => return server_error_response(&err.to_string()),
+        };
+
+        record_payment_access(&resource_url, &parsed.payload.from, accepted_chain_id);
+        return payment_response(tx_hash);
+    }
+
+    if let Some(header) = sign_in_header {
+        let siwx: SignInWithX = match decode_base64_json(&header) {
+            Ok(value) => value,
+            Err(err) => return bad_request_response(&err),
+        };
+
+        if !siwx.signature_scheme.as_deref().unwrap_or("eip191").eq("eip191") {
+            return bad_request_response("Unsupported signature scheme");
+        }
+
+        let expected_chain_id = format!("eip155:{}", chain_id);
+        if siwx.chain_id != expected_chain_id {
+            return bad_request_response("ChainId mismatch");
+        }
+
+        if siwx.domain != host {
+            return bad_request_response("Domain mismatch");
+        }
+
+        if siwx.uri != origin {
+            return bad_request_response("URI mismatch");
+        }
+
+        if let Err(err) = verify_siwx_timestamp(&siwx) {
+            return bad_request_response(&err);
+        }
+
+        if let Err(err) = verify_siwx_signature(&siwx) {
+            return bad_request_response(&err);
+        }
+
+        if !has_payment_access(&resource_url, &siwx.address, chain_id) {
+            return payment_required_response(payment_required, "No prior payment");
+        }
+
+        if is_siwx_nonce_used(&siwx.address, chain_id, &siwx.nonce) {
+            return bad_request_response("Nonce already used");
+        }
+
+        let payload: PaymentAuthorizationPayload = match serde_json::from_slice(&req.body) {
+            Ok(value) => value,
+            Err(_) => return bad_request_response("Invalid request body"),
+        };
+
+        let normalized_from = match normalize_evm_address(&payload.from) {
+            Ok(value) => value,
+            Err(_) => return bad_request_response("Invalid from address"),
+        };
+        let normalized_siwx = match normalize_evm_address(&siwx.address) {
+            Ok(value) => value,
+            Err(_) => return bad_request_response("Invalid SIWx address"),
+        };
+        if normalized_from != normalized_siwx {
+            return bad_request_response("Address mismatch");
+        }
+
+        let submit = match build_submit_request(&payload, chain_id) {
+            Ok(value) => value,
+            Err(err) => return bad_request_response(&err.to_string()),
+        };
+        let tx_hash = match submit_authorization_internal(submit).await {
+            Ok(value) => value,
+            Err(err) => return server_error_response(&err.to_string()),
+        };
+
+        record_siwx_nonce(&siwx.address, chain_id, &siwx.nonce);
+        record_payment_access(&resource_url, &siwx.address, chain_id);
+        return payment_response(tx_hash);
+    }
+
+    payment_required_response(payment_required, "Payment required")
+}
+
+fn record_payment_access(resource: &str, address: &str, chain_id: u64) {
+    if let Ok(normalized) = normalize_evm_address(address) {
+        let key = PaymentAccess {
+            resource: resource.to_string(),
+            address: normalized,
+            chain_id,
+        };
+        state_mut(|state| {
+            state.access_records.insert(key);
+        });
+    }
+}
+
+fn has_payment_access(resource: &str, address: &str, chain_id: u64) -> bool {
+    let normalized = match normalize_evm_address(address) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let key = PaymentAccess {
+        resource: resource.to_string(),
+        address: normalized,
+        chain_id,
+    };
+    state_ref(|state| state.access_records.contains(&key))
+}
+
+fn is_siwx_nonce_used(address: &str, chain_id: u64, nonce: &str) -> bool {
+    let normalized = match normalize_evm_address(address) {
+        Ok(value) => value,
+        Err(_) => return true,
+    };
+    let key = SiwxNonce {
+        address: normalized,
+        chain_id,
+        nonce: nonce.to_string(),
+    };
+    state_ref(|state| state.siwx_nonces.contains(&key))
+}
+
+fn record_siwx_nonce(address: &str, chain_id: u64, nonce: &str) {
+    if let Ok(normalized) = normalize_evm_address(address) {
+        let key = SiwxNonce {
+            address: normalized,
+            chain_id,
+            nonce: nonce.to_string(),
+        };
+        state_mut(|state| {
+            state.siwx_nonces.insert(key);
+        });
+    }
+}
+
+fn build_submit_request(
+    payload: &PaymentAuthorizationPayload,
+    chain_id: u64,
+) -> InternalResult<SubmitAuthorizationRequest> {
+    let asset = Principal::from_text(&payload.asset_principal).map_err(|_| RelayError::JsonError {
+        message: "invalid asset principal".into(),
+    })?;
+    let from_bytes = evm_address_bytes(&payload.from)?;
+    let to_bytes = evm_address_bytes(&payload.to)?;
+    let nonce_bytes = parse_hex_bytes(&payload.nonce)?;
+    if nonce_bytes.len() != 32 {
+        return Err(RelayError::InvalidNonceLength {
+            expected: 32,
+            actual: nonce_bytes.len(),
+        });
+    }
+    let sig_r = parse_hex_bytes(&payload.signature.r)?;
+    let sig_s = parse_hex_bytes(&payload.signature.s)?;
+    if sig_r.len() != 32 {
+        return Err(RelayError::InvalidSignatureLength {
+            field: "sig_r".into(),
+            expected: 32,
+            actual: sig_r.len(),
+        });
+    }
+    if sig_s.len() != 32 {
+        return Err(RelayError::InvalidSignatureLength {
+            field: "sig_s".into(),
+            expected: 32,
+            actual: sig_s.len(),
+        });
+    }
+
+    Ok(SubmitAuthorizationRequest {
+        asset,
+        from: from_bytes.to_vec(),
+        to: to_bytes.to_vec(),
+        value: nat_from_dec(&payload.value)?,
+        valid_after: nat_from_dec(&payload.valid_after)?,
+        valid_before: nat_from_dec(&payload.valid_before)?,
+        nonce: nonce_bytes,
+        sig_v: payload.signature.v,
+        sig_r,
+        sig_s,
+        chain_id: Nat::from(chain_id),
+    })
+}
+
+fn asset_address_for_principal(asset: &Principal) -> Option<String> {
+    state_ref(|state| state.assets.get(asset).map(|cfg| cfg.evm_address.clone()))
+}
+
+fn default_asset_address(state: &FacilitatorState) -> Option<String> {
+    state
+        .assets
+        .values()
+        .find(|cfg| matches!(cfg.status, AssetStatus::Active | AssetStatus::Deprecated))
+        .map(|cfg| cfg.evm_address.clone())
+}
+
+fn verify_siwx_timestamp(siwx: &SignInWithX) -> Result<(), String> {
+    let issued_at = OffsetDateTime::parse(&siwx.issued_at, &Rfc3339)
+        .map_err(|_| "Invalid issuedAt".to_string())?;
+    let now_ms = time() / 1_000_000;
+    let issued_ms = issued_at.unix_timestamp_nanos() / 1_000_000;
+    let skew_ms = (now_ms as i128 - issued_ms).abs() as u128;
+    if skew_ms > 5 * 60 * 1000 {
+        return Err("issuedAt outside allowed window".into());
+    }
+
+    if let Some(expiration) = &siwx.expiration_time {
+        let expires = OffsetDateTime::parse(expiration, &Rfc3339)
+            .map_err(|_| "Invalid expirationTime".to_string())?;
+        let expires_ms = expires.unix_timestamp_nanos() / 1_000_000;
+        if expires_ms <= now_ms as i128 {
+            return Err("Signature expired".into());
+        }
+    }
+
+    if let Some(not_before) = &siwx.not_before {
+        let not_before = OffsetDateTime::parse(not_before, &Rfc3339)
+            .map_err(|_| "Invalid notBefore".to_string())?;
+        let not_before_ms = not_before.unix_timestamp_nanos() / 1_000_000;
+        if not_before_ms > now_ms as i128 {
+            return Err("Signature not yet valid".into());
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_siwx_signature(siwx: &SignInWithX) -> Result<(), String> {
+    let message = format_siwx_message(siwx);
+    let hash = eip191_hash(&message);
+    let (sig, recovery_id) = parse_signature(&siwx.signature)?;
+
+    let verifying_key = VerifyingKey::recover_from_prehash(&hash, &sig, recovery_id)
+        .map_err(|_| "Signature verification failed".to_string())?;
+    let encoded = verifying_key.to_encoded_point(false);
+    let pubkey_bytes = encoded.as_bytes();
+    if pubkey_bytes.len() != 65 {
+        return Err("Signature verification failed".into());
+    }
+    let hashed = keccak256(&pubkey_bytes[1..]);
+    let recovered = to_hex_prefixed(&hashed[12..]);
+    let normalized = normalize_evm_address(&siwx.address).map_err(|_| "Invalid address".to_string())?;
+    if recovered != normalized {
+        return Err("Signature verification failed".into());
+    }
+    Ok(())
+}
+
+fn format_siwx_message(siwx: &SignInWithX) -> String {
+    let header = format!(
+        "{} wants you to sign in with your account:\n{}",
+        siwx.domain, siwx.address
+    );
+    let statement = siwx
+        .statement
+        .as_ref()
+        .map(|value| format!("\n\n{}", value))
+        .unwrap_or_default();
+
+    let mut fields = vec![
+        format!("URI: {}", siwx.uri),
+        format!("Version: {}", siwx.version),
+        format!("Chain ID: {}", siwx.chain_id),
+        format!("Nonce: {}", siwx.nonce),
+        format!("Issued At: {}", siwx.issued_at),
+    ];
+
+    if let Some(expiration_time) = &siwx.expiration_time {
+        fields.push(format!("Expiration Time: {}", expiration_time));
+    }
+    if let Some(not_before) = &siwx.not_before {
+        fields.push(format!("Not Before: {}", not_before));
+    }
+    if let Some(request_id) = &siwx.request_id {
+        fields.push(format!("Request ID: {}", request_id));
+    }
+    if let Some(resources) = &siwx.resources {
+        if !resources.is_empty() {
+            fields.push("Resources:".to_string());
+            for resource in resources {
+                fields.push(format!("- {}", resource));
+            }
+        }
+    }
+
+    format!("{}{}\n\n{}", header, statement, fields.join("\n"))
+}
+
+fn eip191_hash(message: &str) -> [u8; 32] {
+    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+    let mut payload = prefix.into_bytes();
+    payload.extend_from_slice(message.as_bytes());
+    keccak256(&payload)
+}
+
+fn parse_signature(signature: &str) -> Result<(K256Signature, RecoveryId), String> {
+    let bytes = parse_hex_bytes(signature).map_err(|_| "Invalid signature".to_string())?;
+    if bytes.len() != 65 {
+        return Err("Invalid signature length".into());
+    }
+    let sig = K256Signature::try_from(bytes[0..64].as_ref())
+        .map_err(|_| "Invalid signature bytes".to_string())?;
+    let mut v = bytes[64];
+    if v >= 27 {
+        v = v.saturating_sub(27);
+    }
+    let recovery_id =
+        RecoveryId::try_from(v).map_err(|_| "Invalid signature recovery id".to_string())?;
+    Ok((sig, recovery_id))
+}
+
+fn parse_caip2_chain_id(network: &str) -> Option<u64> {
+    let parts: Vec<&str> = network.split(':').collect();
+    if parts.len() != 2 {
+        return None;
+    }
+    if parts[0] != "eip155" {
+        return None;
+    }
+    parts[1].parse::<u64>().ok()
+}
+
+fn parse_origin_and_host(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host = rest.split('/').next().unwrap_or(rest);
+    let origin = format!("{}://{}", scheme, host);
+    Some((origin, host.to_string()))
+}
+
+fn extract_path(url: &str) -> String {
+    let without_scheme = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    let path = match without_scheme.split_once('/') {
+        Some((_, path)) => format!("/{}", path),
+        None => "/".to_string(),
+    };
+    path.split('?').next().unwrap_or("/").to_string()
+}
+
+fn build_payment_required(
+    resource_url: &str,
+    origin: &str,
+    chain_id: u64,
+    asset_address: String,
+    error: &str,
+) -> PaymentRequiredResponse {
+    let requirement = PaymentRequirement {
+        scheme: "exact".to_string(),
+        network: format!("eip155:{}", chain_id),
+        amount: "0".to_string(),
+        asset: asset_address,
+        pay_to: "merchant".to_string(),
+        max_timeout_seconds: 60,
+        schema: None,
+        extra: None,
+    };
+
+    PaymentRequiredResponse {
+        x402_version: X402_VERSION,
+        error: error.to_string(),
+        resource: ResourceInfo {
+            url: resource_url.to_string(),
+            description: "JPYC gasless transfer".to_string(),
+            website: Some(origin.to_string()),
+            mime_type: Some("application/json".to_string()),
+        },
+        accepts: vec![requirement],
+        extensions: None,
+    }
+}
+
+fn decode_base64_json<T: for<'de> Deserialize<'de>>(value: &str) -> Result<T, String> {
+    let decoded = Base64Engine
+        .decode(value.as_bytes())
+        .map_err(|_| "Invalid base64 data".to_string())?;
+    serde_json::from_slice(&decoded).map_err(|_| "Invalid JSON payload".to_string())
+}
+
+fn encode_base64_json<T: Serialize>(value: &T) -> Result<String, String> {
+    let encoded = serde_json::to_vec(value).map_err(|_| "Invalid JSON payload".to_string())?;
+    Ok(Base64Engine.encode(encoded))
+}
+
+fn header_value<'a>(headers: &'a [HeaderField], name: &str) -> Option<&'a str> {
+    let target = name.to_ascii_lowercase();
+    headers.iter().find_map(|(key, value)| {
+        if key.to_ascii_lowercase() == target {
+            Some(value.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn payment_required_response(required: PaymentRequiredResponse, error_message: &str) -> HttpResponse {
+    let encoded = match encode_base64_json(&required) {
+        Ok(value) => value,
+        Err(_) => return server_error_response("Failed to encode PAYMENT-REQUIRED"),
+    };
+    let body = json!({ "error": error_message });
+    let mut headers = vec![(PAYMENT_REQUIRED_HEADER.to_string(), encoded)];
+    json_response(402, &body, &mut headers)
+}
+
+fn payment_response(tx_hash: String) -> HttpResponse {
+    let body = PaymentResponse { tx_hash };
+    let encoded = match encode_base64_json(&body) {
+        Ok(value) => value,
+        Err(_) => return server_error_response("Failed to encode PAYMENT-RESPONSE"),
+    };
+    let mut headers = vec![(PAYMENT_RESPONSE_HEADER.to_string(), encoded)];
+    json_response(200, &body, &mut headers)
+}
+
+fn cors_preflight_response() -> HttpResponse {
+    HttpResponse {
+        status_code: 204,
+        headers: cors_headers(),
+        body: Vec::new(),
+        streaming_strategy: None,
+        upgrade: None,
+    }
+}
+
+fn method_not_allowed_response(message: &str) -> HttpResponse {
+    let body = json!({ "error": message });
+    json_response(405, &body, &mut Vec::new())
+}
+
+fn not_found_response() -> HttpResponse {
+    let body = json!({ "error": "Not found" });
+    json_response(404, &body, &mut Vec::new())
+}
+
+fn bad_request_response(message: &str) -> HttpResponse {
+    let body = json!({ "error": message });
+    json_response(400, &body, &mut Vec::new())
+}
+
+fn server_error_response(message: &str) -> HttpResponse {
+    let body = json!({ "error": message });
+    json_response(500, &body, &mut Vec::new())
+}
+
+fn json_response(status: u16, body: &impl Serialize, headers: &mut Vec<HeaderField>) -> HttpResponse {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{\"error\":\"serialize\"}".to_vec());
+    headers.push((
+        "Content-Type".to_string(),
+        "application/json".to_string(),
+    ));
+    let mut merged = cors_headers();
+    merged.append(headers);
+    HttpResponse {
+        status_code: status,
+        headers: merged,
+        body: payload,
+        streaming_strategy: None,
+        upgrade: None,
+    }
+}
+
+fn cors_headers() -> Vec<HeaderField> {
+    vec![
+        ("Access-Control-Allow-Origin".to_string(), CORS_ALLOW_ORIGIN.to_string()),
+        (
+            "Access-Control-Allow-Methods".to_string(),
+            "POST, OPTIONS".to_string(),
+        ),
+        (
+            "Access-Control-Allow-Headers".to_string(),
+            "content-type, payment-signature, sign-in-with-x".to_string(),
+        ),
+        (
+            "Access-Control-Expose-Headers".to_string(),
+            "payment-required, payment-response".to_string(),
+        ),
+    ]
+}
+
 fn nat_to_u32(value: &Nat) -> InternalResult<u32> {
     value
         .0
@@ -1021,6 +1791,19 @@ fn nat_to_u64(value: &Nat) -> InternalResult<u64> {
         .ok_or_else(|| RelayError::NumberOutOfRange {
             field: "u64".to_string(),
         })
+}
+
+fn nat_from_dec(value: &str) -> InternalResult<Nat> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(RelayError::NumberOutOfRange {
+            field: "decimal".into(),
+        });
+    }
+    let parsed = BigUint::from_str(trimmed).map_err(|_| RelayError::NumberOutOfRange {
+        field: "decimal".into(),
+    })?;
+    Ok(Nat::from(parsed))
 }
 
 fn resolve_chain_id(configured: Option<Nat>, requested: Nat) -> InternalResult<Nat> {
@@ -1197,7 +1980,7 @@ fn daily_cap_in_smallest_unit(config: &RateLimitConfig) -> Option<Nat> {
     }
 }
 
-fn enforce_rate_limits(state: &mut RelayerState, from: &str, amount: &Nat) -> InternalResult<()> {
+fn enforce_rate_limits(state: &mut FacilitatorState, from: &str, amount: &Nat) -> InternalResult<()> {
     let now_sec = time() / 1_000_000_000;
     if state.rate_limit.per_addr_per_min > 0 {
         let window = now_sec / 60;
@@ -1590,7 +2373,7 @@ fn derive_y_parity(
     }
 
     Err(RelayError::SignatureRecoveryFailed {
-        message: "no recovery id produced expected relayer address".into(),
+        message: "no recovery id produced expected facilitator address".into(),
     })
 }
 
@@ -1793,7 +2576,7 @@ async fn rpc_request(_chain_id: u64, payload: Value) -> InternalResult<Value> {
         },
         IcHttpHeader {
             name: "Idempotency-Key".to_string(),
-            value: format!("relayer-{}", next_json_rpc_id()),
+            value: format!("facilitator-{}", next_json_rpc_id()),
         },
     ];
 
@@ -1916,7 +2699,7 @@ mod tests {
     #[test]
     fn generate_candid() {
         let did = super::__export_service();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("relayer.did");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("facilitator.did");
         std::fs::write(path, did).unwrap();
     }
 }

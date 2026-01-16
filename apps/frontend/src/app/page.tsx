@@ -37,10 +37,11 @@ import Link from "next/link";
 import { clientEnv } from "@/lib/env";
 import { publicClient } from "@/lib/viem";
 import { ERC20_META_ABI } from "@/lib/abi/erc20Meta";
+import { getFacilitatorActor } from "@/lib/facilitator-client";
 
 interface InfoResponse {
-  relayer_canister_id: string;
-  relayer_addr: string;
+  facilitator_canister_id: string;
+  facilitator_addr: string;
   threshold_wei: string;
   gas_wei: string;
   cycles_balance: string;
@@ -72,6 +73,22 @@ const encodeBase64Json = (value: unknown) => {
   return btoa(binary);
 };
 
+const buildFacilitatorSubmitUrl = () => {
+  const icHost = new URL(clientEnv.NEXT_PUBLIC_IC_HOST);
+  const canisterId = clientEnv.NEXT_PUBLIC_FACILITATOR_CANISTER_ID;
+  const isLocal =
+    icHost.hostname === "localhost" || icHost.hostname === "127.0.0.1";
+
+  if (isLocal) {
+    return `${icHost.origin}/api/submit?canisterId=${canisterId}`;
+  }
+
+  return `${icHost.protocol}//${canisterId}.${icHost.host}/api/submit`;
+};
+
+const isHexAddress = (value: string): value is `0x${string}` =>
+  /^0x[a-fA-F0-9]{40}$/.test(value);
+
 export default function HomePage() {
   const queryClient = useQueryClient();
   const { address, isConnected, chainId } = useAccount();
@@ -92,44 +109,78 @@ export default function HomePage() {
   const tokenMetaQuery = useQuery({
     queryKey: ["token-meta"],
     queryFn: async () => {
-      const res = await fetch("/api/token-meta", { cache: "no-cache" });
-      if (!res.ok) {
-        throw new Error("Failed to fetch token metadata");
+      const address = clientEnv.NEXT_PUBLIC_JPYC_ADDRESS;
+      if (!isHexAddress(address)) {
+        throw new Error("Invalid JPYC address");
       }
-      return res.json() as Promise<{
-        name: string;
-        decimals: number;
-      }>;
+      const [name, decimals] = await Promise.all([
+        publicClient.readContract({
+          address,
+          abi: ERC20_META_ABI,
+          functionName: "name",
+        }),
+        publicClient.readContract({
+          address,
+          abi: ERC20_META_ABI,
+          functionName: "decimals",
+        }),
+      ]);
+      return { name: String(name), decimals: Number(decimals) };
     },
     staleTime: Infinity,
   });
 
   const infoQuery = useQuery({
-    queryKey: ["relayer-info"],
+    queryKey: ["facilitator-info"],
     queryFn: async (): Promise<InfoResponse> => {
-      const res = await fetch("/api/info", { cache: "no-cache" });
-      if (!res.ok) throw new Error("Failed to fetch relayer info");
-      return res.json();
+      const actor = await getFacilitatorActor();
+      const info = await actor.info();
+      return {
+        facilitator_canister_id: clientEnv.NEXT_PUBLIC_FACILITATOR_CANISTER_ID,
+        facilitator_addr: info.facilitator_addr,
+        threshold_wei: info.threshold_wei.toString(),
+        gas_wei: info.gas_wei.toString(),
+        cycles_balance: info.cycles_balance.toString(),
+      };
     },
     refetchInterval: 15_000,
   });
 
   const gasBalanceQuery = useQuery({
-    queryKey: ["relayer-gas"],
+    queryKey: ["facilitator-gas"],
     queryFn: async (): Promise<{ gas_wei: string }> => {
-      const res = await fetch("/api/gas-balance", { cache: "no-cache" });
-      if (!res.ok) throw new Error("Failed to fetch relayer gas balance");
-      return res.json();
+      const facilitatorAddress = clientEnv.NEXT_PUBLIC_FACILITATOR_ADDRESS;
+      if (!facilitatorAddress) {
+        throw new Error("Facilitator address not configured");
+      }
+      if (!isHexAddress(facilitatorAddress)) {
+        throw new Error("Invalid facilitator address");
+      }
+      const balance = await publicClient.getBalance({
+        address: facilitatorAddress,
+      });
+      return { gas_wei: balance.toString() };
     },
     refetchInterval: 15_000,
   });
 
   const logsQuery = useQuery({
-    queryKey: ["relayer-logs"],
+    queryKey: ["facilitator-logs"],
     queryFn: async (): Promise<{ logs: LogsResponseItem[] }> => {
-      const res = await fetch("/api/logs?limit=20", { cache: "no-cache" });
-      if (!res.ok) throw new Error("Failed to fetch relayer logs");
-      return res.json();
+      const actor = await getFacilitatorActor();
+      const logs = await actor.logs([], 20);
+      return {
+        logs: logs.map((entry) => ({
+          id: entry.id.toString(),
+          ts: entry.ts.toString(),
+          from: entry.from,
+          to: entry.to,
+          value: entry.value.toString(),
+          status: entry.status,
+          tx: entry.tx[0],
+          fail_reason: entry.fail_reason[0],
+        })),
+      };
     },
     refetchInterval: 20_000,
   });
@@ -156,19 +207,29 @@ export default function HomePage() {
       const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
       const nonceHex = bytesToHex(nonceBytes);
 
+      if (!isHexAddress(address)) {
+        throw new Error("ウォレットアドレスが無効です");
+      }
+      if (!isHexAddress(toAddress)) {
+        throw new Error("送金先アドレスが無効です");
+      }
+      if (!isHexAddress(clientEnv.NEXT_PUBLIC_JPYC_ADDRESS)) {
+        throw new Error("JPYC コントラクトアドレスが無効です");
+      }
+
       const message = {
-        from: address as `0x${string}`,
-        to: toAddress as `0x${string}`,
+        from: address,
+        to: toAddress,
         value,
         validAfter: BigInt(0),
         validBefore,
         nonce: nonceHex,
-      } as const;
+      };
 
       const domain: TypedDataDomain = {
         name,
         chainId: BigInt(clientEnv.NEXT_PUBLIC_CHAIN_ID),
-        verifyingContract: clientEnv.NEXT_PUBLIC_JPYC_ADDRESS as `0x${string}`,
+        verifyingContract: clientEnv.NEXT_PUBLIC_JPYC_ADDRESS,
       };
       domain.version = "1";
 
@@ -199,7 +260,7 @@ export default function HomePage() {
         network: `eip155:${clientEnv.NEXT_PUBLIC_CHAIN_ID}`,
         amount: value.toString(),
         asset: clientEnv.NEXT_PUBLIC_JPYC_ADDRESS,
-        payTo: clientEnv.NEXT_PUBLIC_RELAYER_ADDRESS ?? "merchant",
+        payTo: clientEnv.NEXT_PUBLIC_FACILITATOR_ADDRESS ?? "merchant",
         maxTimeoutSeconds: clientEnv.NEXT_PUBLIC_AUTH_VALIDITY_SECONDS,
       };
 
@@ -218,7 +279,7 @@ export default function HomePage() {
         accepted,
       };
 
-      const response = await fetch("/api/submit", {
+      const response = await fetch(buildFacilitatorSubmitUrl(), {
         method: "POST",
         headers: {
           "PAYMENT-SIGNATURE": encodeBase64Json(paymentPayload),
@@ -230,9 +291,13 @@ export default function HomePage() {
         throw new Error(error ?? "リレー送信に失敗しました");
       }
 
-      const data = (await response.json()) as SubmitResponse;
-      await queryClient.invalidateQueries({ queryKey: ["relayer-logs"] });
-      return data;
+      const data = await response.json();
+      if (!data || typeof data.txHash !== "string") {
+        throw new Error("送金結果の取得に失敗しました");
+      }
+      const submitData: SubmitResponse = { txHash: data.txHash };
+      await queryClient.invalidateQueries({ queryKey: ["facilitator-logs"] });
+      return submitData;
     },
     onSuccess(data) {
       setLastResult(data.txHash);
@@ -485,15 +550,15 @@ export default function HomePage() {
                 ) : (
                   <>
                     <div>
-                      <span className="text-neutral-500">Relayer address</span>
+                      <span className="text-neutral-500">Facilitator address</span>
                       <p className="font-mono text-xs text-neutral-700">
-                        {infoQuery.data?.relayer_addr ?? "-"}
+                        {infoQuery.data?.facilitator_addr ?? "-"}
                       </p>
                     </div>
                     <div>
-                      <span className="text-neutral-500">Relayer canister</span>
+                      <span className="text-neutral-500">Facilitator canister</span>
                       <p className="font-mono text-xs text-neutral-700">
-                        {infoQuery.data?.relayer_canister_id ?? "-"}
+                        {infoQuery.data?.facilitator_canister_id ?? "-"}
                       </p>
                     </div>
                     <div className="flex items-center justify-between text-xs text-neutral-600">
