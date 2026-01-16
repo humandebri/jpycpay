@@ -191,6 +191,7 @@ service : {
     sig_v: nat8;
     sig_r: blob;
     sig_s: blob;
+    chain_id: nat;
   }) -> (variant { ok: text; err: text });
 
   info: () -> (record { relayer_addr: text; gas_wei: nat; threshold_wei: nat }) query;

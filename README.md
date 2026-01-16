@@ -11,6 +11,7 @@
   - `relayer.did` — Candid IF 定義
   - `src/lib.rs` — ステート管理・管理 API・EVM RPC 呼び出しラッパ
 - `docs/JPYC_GASLESS.md` — 詳細ドキュメント
+- `docs/X402_V2.md` — x402 v2 の統合ノート
 
 ## 使い方
 

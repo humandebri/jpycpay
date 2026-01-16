@@ -46,6 +46,7 @@ type SubmitAuthorizationRequest = record {
   sig_s : blob;
   sig_v : nat8;
   nonce : blob;
+  chain_id : nat;
 };
 service : (opt InitArgs) -> {
   add_asset : (principal, text, nat) -> ();

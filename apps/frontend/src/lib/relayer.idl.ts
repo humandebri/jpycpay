@@ -1,3 +1,6 @@
+// Where: apps/frontend/src/lib/relayer.idl.ts
+// What: Candid bindings for the relayer canister API.
+// Why: Keep frontend types aligned with the canister interface.
 import type { Principal } from "@dfinity/principal";
 
 type CandidIDL = typeof import("@dfinity/candid").IDL;
@@ -35,6 +38,7 @@ export const idlFactory = ({ IDL }: { IDL: CandidIDL }) => {
     sig_s: IDL.Vec(IDL.Nat8),
     sig_v: IDL.Nat8,
     nonce: IDL.Vec(IDL.Nat8),
+    chain_id: IDL.Nat,
   });
 
   return IDL.Service({
@@ -88,6 +92,7 @@ export interface SubmitAuthorizationRequest {
   sig_s: Uint8Array;
   sig_v: number;
   nonce: Uint8Array;
+  chain_id: bigint;
 }
 
 export interface InitArgs {

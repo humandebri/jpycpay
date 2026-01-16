@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --test src/lib/x402.test.mjs"
   },
   "dependencies": {
     "@dfinity/agent": "^1.1.0",

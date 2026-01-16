@@ -139,6 +139,7 @@ struct SubmitAuthorizationRequest {
     sig_v: u8,
     sig_r: Vec<u8>,
     sig_s: Vec<u8>,
+    chain_id: Nat,
 }
 
 #[derive(Clone, Debug, CandidType, Deserialize, Serialize)]
@@ -168,6 +169,10 @@ enum RelayError {
     Paused,
     ConfigurationMissing {
         field: String,
+    },
+    ChainIdMismatch {
+        expected: Nat,
+        actual: Nat,
     },
     RelayerAddressMissing,
     AssetNotRegistered,
@@ -770,13 +775,11 @@ async fn submit_authorization_internal(req: SubmitAuthorizationRequest) -> Inter
         }
     };
 
-    let chain_id_nat = match chain_id_opt {
-        Some(ref id) => id.clone(),
-        None => {
-            mark_log_failure(log_id, "chain id not configured");
-            return Err(RelayError::ConfigurationMissing {
-                field: "chain_id".into(),
-            });
+    let chain_id_nat = match resolve_chain_id(chain_id_opt, req.chain_id.clone()) {
+        Ok(value) => value,
+        Err(err) => {
+            mark_log_failure(log_id, &err.to_string());
+            return Err(err);
         }
     };
 
@@ -1018,6 +1021,20 @@ fn nat_to_u64(value: &Nat) -> InternalResult<u64> {
         .ok_or_else(|| RelayError::NumberOutOfRange {
             field: "u64".to_string(),
         })
+}
+
+fn resolve_chain_id(configured: Option<Nat>, requested: Nat) -> InternalResult<Nat> {
+    if let Some(configured_chain_id) = configured {
+        if configured_chain_id != requested {
+            return Err(RelayError::ChainIdMismatch {
+                expected: configured_chain_id,
+                actual: requested,
+            });
+        }
+        return Ok(configured_chain_id);
+    }
+
+    Ok(requested)
 }
 
 fn to_hex_address(bytes: &[u8]) -> InternalResult<String> {
@@ -1878,6 +1895,22 @@ mod tests {
 
         let n64 = Nat::from(1_000_000_u64);
         assert_eq!(nat_to_u64(&n64).unwrap(), 1_000_000_u64);
+    }
+
+    #[test]
+    fn resolve_chain_id_matches_config() {
+        let configured = Some(Nat::from(137_u32));
+        let requested = Nat::from(137_u32);
+        let resolved = resolve_chain_id(configured, requested).unwrap();
+        assert_eq!(resolved, Nat::from(137_u32));
+    }
+
+    #[test]
+    fn resolve_chain_id_rejects_mismatch() {
+        let configured = Some(Nat::from(137_u32));
+        let requested = Nat::from(1_u32);
+        let result = resolve_chain_id(configured, requested);
+        assert!(result.is_err());
     }
 
     #[test]

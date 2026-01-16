@@ -1,5 +1,9 @@
 "use client";
 
+// Where: apps/frontend/src/app/page.tsx
+// What: Build x402 v2 payment payloads for submit requests.
+// Why: Keep the client in sync with the v2 header-based protocol.
+
 import { useState, useMemo, useRef, useEffect } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -56,6 +60,17 @@ interface LogsResponseItem {
 interface SubmitResponse {
   txHash: string;
 }
+
+// Browser-safe base64 encoder for JSON payloads.
+const encodeBase64Json = (value: unknown) => {
+  const json = JSON.stringify(value);
+  const bytes = new TextEncoder().encode(json);
+  let binary = "";
+  bytes.forEach((byte) => {
+    binary += String.fromCharCode(byte);
+  });
+  return btoa(binary);
+};
 
 export default function HomePage() {
   const queryClient = useQueryClient();
@@ -179,10 +194,18 @@ export default function HomePage() {
       const sigBytes = hexToBytes(signature);
       const v = sigBytes[sigBytes.length - 1];
 
-      const response = await fetch("/api/submit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const accepted = {
+        scheme: "exact",
+        network: `eip155:${clientEnv.NEXT_PUBLIC_CHAIN_ID}`,
+        amount: value.toString(),
+        asset: clientEnv.NEXT_PUBLIC_JPYC_ADDRESS,
+        payTo: clientEnv.NEXT_PUBLIC_RELAYER_ADDRESS ?? "merchant",
+        maxTimeoutSeconds: clientEnv.NEXT_PUBLIC_AUTH_VALIDITY_SECONDS,
+      };
+
+      const paymentPayload = {
+        x402Version: 2,
+        payload: {
           assetPrincipal: clientEnv.NEXT_PUBLIC_JPYC_ASSET_PRINCIPAL,
           from: message.from,
           to: message.to,
@@ -191,7 +214,15 @@ export default function HomePage() {
           validBefore: message.validBefore.toString(),
           nonce: nonceHex,
           signature: { v, r, s },
-        }),
+        },
+        accepted,
+      };
+
+      const response = await fetch("/api/submit", {
+        method: "POST",
+        headers: {
+          "PAYMENT-SIGNATURE": encodeBase64Json(paymentPayload),
+        },
       });
 
       if (!response.ok) {
