@@ -16,10 +16,6 @@
         "--package",
         "facilitator"
       ]
-    },
-    "jpyc_wrapper": {
-      "type": "motoko",
-      "main": "canisters/jpyc_wrapper/main.mo"
     }
   },
   "defaults": {

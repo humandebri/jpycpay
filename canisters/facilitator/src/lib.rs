@@ -495,7 +495,7 @@ impl Default for InitArgs {
     fn default() -> Self {
         Self {
             admins: Vec::new(),
-            ecdsa_key_name: "test_key_1".to_string(),
+            ecdsa_key_name: "key_1".to_string(),
             chain_id: None,
             ecdsa_derivation_path: None,
             threshold_wei: Some(Nat::from(0u32)),
